@@ -14,7 +14,7 @@ type latencyEstimator struct {
 }
 
 type latencyEstimatorConfig struct {
-	Alpha   float64       // Smoothing factor for the estimator (0 < alpha <= 1)
+	Alpha   float64       // Smoothing factor for the estimator (0 <= alpha <= 1; 0 leaves the estimate unchanged)
 	Initial time.Duration // Initial latency estimate
 }
 
