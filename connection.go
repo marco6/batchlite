@@ -12,10 +12,9 @@ import (
 // batch
 // ---------------------------------------------------------------------------
 
-// batch represents one outer BEGIN / COMMIT cycle. It is created on the first
-// write, replaced after each COMMIT, and held by batchRows so they can learn
-// the COMMIT outcome. The GC keeps old batches alive until the last reader
-// drops its reference.
+// batch represents a transaction outcome. It signals completion via done channel
+// and stores the associated error. Multiple readers can wait on the same batch
+// to learn the transaction result.
 type batch struct {
 	done chan struct{}
 	err  error
@@ -45,6 +44,7 @@ type connIface interface {
 	driver.Conn
 	driver.ExecerContext
 	driver.QueryerContext
+	driver.ConnPrepareContext
 }
 
 // execStmtIface is the interface required of prepared internal statements
@@ -108,7 +108,7 @@ type sharedConn struct {
 func newSharedConn(conn driver.Conn, estimator *latencyEstimator, cfg connConfig) (*sharedConn, error) {
 	c, ok := conn.(connIface)
 	if !ok {
-		return nil, fmt.Errorf("batchlite: driver connection does not implement ExecerContext and QueryerContext")
+		return nil, fmt.Errorf("batchlite: driver connection does not implement ExecerContext, QueryerContext or ConnPrepareContext")
 	}
 
 	saveptName := fmt.Sprintf("sp_%016x", rand.Uint64())
@@ -148,7 +148,7 @@ func newSharedConn(conn driver.Conn, estimator *latencyEstimator, cfg connConfig
 		stmtRelease:    stmtRelease,
 		stmtRollbackTo: stmtRollbackTo,
 	}
-	if err := sc.beginOuter(); err != nil {
+	if err := sc.beginBatch(); err != nil {
 		return nil, err
 	}
 	return sc, nil
@@ -187,36 +187,8 @@ func (c *sharedConn) markWork() {
 	wait := time.Duration(float64(c.estimator.Estimate()) * c.cfg.TargetLatencyDrop)
 	go func() {
 		time.Sleep(wait)
-		c.doCommit(b)
+		c.commitBatch(b)
 	}()
-}
-
-// doCommit acquires the lock and issues COMMIT, updates the EWMA, reopens the
-// outer transaction, and signals the batch. On any failure the connection is
-// marked bad — a failed COMMIT or a failed re-open both leave the state
-// unrecoverable. If the connection was already closed, the batch is completed
-// with the lock error so that Close's wait() call unblocks.
-func (c *sharedConn) doCommit(b *batch) {
-	if err := c.lock(context.Background()); err != nil {
-		b.complete(err)
-		return
-	}
-	defer c.unlock()
-
-	c.current = nil
-
-	start := time.Now()
-	_, err := c.stmtCommit.ExecContext(context.Background(), nil)
-	if err == nil {
-		c.estimator.Record(time.Since(start))
-		if beginErr := c.beginOuter(); beginErr != nil {
-			c.closed = true
-			err = beginErr
-		}
-	} else {
-		c.closed = true
-	}
-	b.complete(err)
 }
 
 // markClosed atomically marks the connection as closed and returns the pending
@@ -249,44 +221,56 @@ func (c *sharedConn) Close() error {
 	return c.conn.Close()
 }
 
-func (c *sharedConn) beginOuter() error {
+func (c *sharedConn) beginBatch() error {
 	_, err := c.stmtBegin.ExecContext(context.Background(), nil)
 	return err
 }
 
-func (c *sharedConn) execSavepoint() error {
+// commitBatch acquires the lock and issues COMMIT, updates the EWMA, reopens the
+// outer transaction, and signals the batch. On any failure the connection is
+// marked bad — a failed COMMIT or a failed re-open both leave the state
+// unrecoverable. If the connection was already closed, the batch is completed
+// with the lock error so that Close's wait() call unblocks.
+func (c *sharedConn) commitBatch(b *batch) {
+	if err := c.lock(context.Background()); err != nil {
+		b.complete(err)
+		return
+	}
+	defer c.unlock()
+
+	c.current = nil
+
+	start := time.Now()
+	_, err := c.stmtCommit.ExecContext(context.Background(), nil)
+	if err == nil {
+		c.estimator.Record(time.Since(start))
+		if beginErr := c.beginBatch(); beginErr != nil {
+			c.closed = true
+			err = beginErr
+		}
+	} else {
+		c.closed = true
+	}
+	b.complete(err)
+}
+
+func (c *sharedConn) beginInner() error {
 	_, err := c.stmtSavepoint.ExecContext(context.Background(), nil)
 	return err
 }
 
-func (c *sharedConn) execRelease() error {
+func (c *sharedConn) commitInner() error {
 	_, err := c.stmtRelease.ExecContext(context.Background(), nil)
 	return err
 }
 
-func (c *sharedConn) execRollbackTo() error {
+func (c *sharedConn) rollbackInner() error {
 	_, err := c.stmtRollbackTo.ExecContext(context.Background(), nil)
 	return err
 }
 
 func (c *sharedConn) execOnConn(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	return c.conn.ExecContext(ctx, query, args)
-}
-
-func (c *sharedConn) queryOnConn(ctx context.Context, query string, args []driver.NamedValue, sc *sharedConn) (driver.Rows, error) {
-	inner, err := c.conn.QueryContext(ctx, query, args)
-	if err != nil {
-		return nil, err
-	}
-	return &batchRows{inner: inner, sc: sc}, nil
-}
-
-func (c *sharedConn) queryFromStmt(ctx context.Context, s stmtIface, args []driver.NamedValue, sc *sharedConn) (driver.Rows, error) {
-	inner, err := s.QueryContext(ctx, args)
-	if err != nil {
-		return nil, err
-	}
-	return &batchRows{inner: inner, sc: sc}, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -334,10 +318,12 @@ func (c *virtualConn) BeginTx(ctx context.Context, opts driver.TxOptions) (drive
 		return nil, err
 	}
 
-	if err := c.sc.execSavepoint(); err != nil {
+	if err := c.sc.beginInner(); err != nil {
 		c.sc.unlock()
 		return nil, err
 	}
+	// TODO: we might want to defer the markWork call until the first statement execution so that
+	// we give the transaction some more time to bulk the changes.
 	c.sc.markWork()
 	c.txActive = true
 	return &virtualTx{conn: c}, nil
@@ -356,7 +342,7 @@ func (c *virtualConn) ExecContext(ctx context.Context, query string, args []driv
 	}
 	defer c.sc.unlock()
 	c.sc.markWork()
-	return c.sc.execOnConn(context.Background(), query, args)
+	return c.sc.execOnConn(ctx, query, args)
 }
 
 // --- driver.QueryerContext ---
@@ -370,12 +356,12 @@ func (c *virtualConn) QueryContext(ctx context.Context, query string, args []dri
 	if err := c.sc.lock(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := c.sc.queryOnConn(context.Background(), query, args, c.sc)
+	rows, err := c.sc.conn.QueryContext(ctx, query, args)
 	if err != nil {
 		c.sc.unlock()
 		return nil, err
 	}
-	return rows, nil
+	return &virtualRows{Rows: rows, sc: c.sc}, nil
 }
 
 // --- driver.ConnPrepareContext ---
@@ -388,7 +374,7 @@ func (c *virtualConn) PrepareContext(ctx context.Context, query string) (driver.
 		defer c.sc.unlock()
 	}
 	// Preparing a statement is metadata; don't mark it as work.
-	stmt, err := c.sc.conn.Prepare(query)
+	stmt, err := c.sc.conn.PrepareContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +399,7 @@ func (t *virtualTx) Commit() error {
 		t.conn.txActive = false
 		t.conn.sc.unlock()
 	}()
-	return t.conn.sc.execRelease()
+	return t.conn.sc.commitInner()
 }
 
 func (t *virtualTx) Rollback() error {
@@ -421,10 +407,10 @@ func (t *virtualTx) Rollback() error {
 		t.conn.txActive = false
 		t.conn.sc.unlock()
 	}()
-	if err := t.conn.sc.execRollbackTo(); err != nil {
+	if err := t.conn.sc.rollbackInner(); err != nil {
 		return err
 	}
-	return t.conn.sc.execRelease()
+	return t.conn.sc.commitInner()
 }
 
 // ---------------------------------------------------------------------------
@@ -464,7 +450,7 @@ func (s *virtualStmt) ExecContext(ctx context.Context, args []driver.NamedValue)
 		defer s.conn.sc.unlock()
 	}
 	s.conn.sc.markWork()
-	return s.stmt.ExecContext(context.Background(), args)
+	return s.stmt.ExecContext(ctx, args)
 }
 
 func (s *virtualStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
@@ -472,14 +458,19 @@ func (s *virtualStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 		if err := s.conn.sc.lock(ctx); err != nil {
 			return nil, err
 		}
-		rows, err := s.conn.sc.queryFromStmt(context.Background(), s.stmt, args, s.conn.sc)
+		rows, err := s.stmt.QueryContext(ctx, args)
 		if err != nil {
 			s.conn.sc.unlock()
 			return nil, err
 		}
-		return rows, nil
+		return &virtualRows{Rows: rows, sc: s.conn.sc}, nil
 	}
-	return s.conn.sc.queryFromStmt(context.Background(), s.stmt, args, nil)
+
+	rows, err := s.stmt.QueryContext(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return &virtualRows{Rows: rows, sc: nil}, nil
 }
 
 func valuesToNamed(vals []driver.Value) []driver.NamedValue {
@@ -490,38 +481,40 @@ func valuesToNamed(vals []driver.Value) []driver.NamedValue {
 	return named
 }
 
-// ---------------------------------------------------------------------------
-// batchRows
-// ---------------------------------------------------------------------------
-
-// batchRows wraps a live driver.Rows cursor and holds the sharedConn lock
+// virtualRows wraps a live driver.Rows cursor and holds the sharedConn lock
 // until Close is called. This prevents any write (or commit) from racing with
 // an open read cursor on the same connection.
 //
 // sc is nil when the query was issued inside a transaction (the tx itself owns
 // the lock and will release it on Commit/Rollback).
-type batchRows struct {
-	inner  driver.Rows
+type virtualRows struct {
+	driver.Rows
 	sc     *sharedConn // non-nil if this rows instance owns the lock
 	closed bool
 }
 
-func (r *batchRows) Columns() []string { return r.inner.Columns() }
-
-func (r *batchRows) Next(dest []driver.Value) error {
-	return r.inner.Next(dest)
-}
-
 // Close releases the cursor and, if this rows instance owns the lock, unlocks
 // the sharedConn. Safe to call multiple times.
-func (r *batchRows) Close() error {
+func (r *virtualRows) Close() error {
 	if r.closed {
 		return nil
 	}
 	r.closed = true
-	err := r.inner.Close()
-	if r.sc != nil {
-		r.sc.unlock()
+	err := r.Rows.Close()
+
+	// If the query was issued outside a transaction, this rows holds the lock
+	// and must release it. Moreover, in the case it *wasn't* part of the transaction
+	// we might have read data from uncommitted work, so we need a way to tell
+	// the user if the data they read was in the end valid or not. We do this by
+	// waiting for the batch to complete and returning its error (if any) from Close.
+	if r.sc == nil {
+		return err
 	}
-	return err
+	batch := r.sc.current
+	r.sc.unlock()
+	if err != nil {
+		return err
+	}
+	batch.wait()
+	return batch.err
 }
