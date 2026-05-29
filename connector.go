@@ -7,11 +7,6 @@ import (
 	"time"
 )
 
-const (
-	defaultEWMAAlpha      = 0.1
-	defaultInitialLatency = time.Millisecond
-)
-
 // Config controls the behaviour of a BatchConnector.
 type Config struct {
 	// TargetLatencyDrop is the fraction of the estimated commit latency to
@@ -27,23 +22,25 @@ type Config struct {
 
 	// EWMAAlpha is the smoothing factor for the commit-latency estimator.
 	// Values closer to 1 give more weight to recent observations.
-	// Default: 0.1. Must be in (0, 1].
+	// Must be in (0, 1].
 	EWMAAlpha float64
 
 	// InitialLatency seeds the EWMA before any real commits have been
-	// observed. Default: 1ms.
+	// observed. Must be > 0.
 	InitialLatency time.Duration
 }
 
-func (c *Config) withDefaults() Config {
-	out := *c
-	if out.EWMAAlpha <= 0 || out.EWMAAlpha > 1 {
-		out.EWMAAlpha = defaultEWMAAlpha
+func (c Config) validate() error {
+	if c.TargetLatencyDrop < 0 || c.TargetLatencyDrop >= 1 {
+		return fmt.Errorf("batchlite: TargetLatencyDrop must be in [0, 1), got %v", c.TargetLatencyDrop)
 	}
-	if out.InitialLatency <= 0 {
-		out.InitialLatency = defaultInitialLatency
+	if c.EWMAAlpha <= 0 || c.EWMAAlpha > 1 {
+		return fmt.Errorf("batchlite: EWMAAlpha must be in (0, 1], got %v", c.EWMAAlpha)
 	}
-	return out
+	if c.InitialLatency <= 0 {
+		return fmt.Errorf("batchlite: InitialLatency must be > 0, got %v", c.InitialLatency)
+	}
+	return nil
 }
 
 // Connector wraps a driver.Connector and batches writes through a single
@@ -61,10 +58,9 @@ type Connector struct {
 // keeps an outer BEGIN DEFERRED transaction open at all times. Call Close when
 // done to commit any pending batch and release the connection.
 func New(connector driver.Connector, cfg Config) (*Connector, error) {
-	if cfg.TargetLatencyDrop < 0 || cfg.TargetLatencyDrop >= 1 {
-		return nil, fmt.Errorf("batchlite: TargetLatencyDrop must be in [0, 1), got %v", cfg.TargetLatencyDrop)
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
-	cfg = cfg.withDefaults()
 
 	estimator := newLatencyEstimator(latencyEstimatorConfig{
 		Alpha:   cfg.EWMAAlpha,
@@ -99,12 +95,9 @@ func (b *Connector) Connect(_ context.Context) (driver.Conn, error) {
 	return newVirtualConn(b.sc), nil
 }
 
-// Driver returns a driver.Driver that opens new BatchConnectors backed by the
-// same underlying connector.
-//
-// Driver implements driver.Connector.
+// Driver returns the underlying database driver.
 func (b *Connector) Driver() driver.Driver {
-	return &batchDriver{connector: b.underlying, cfg: b.cfg}
+	return b.underlying.Driver()
 }
 
 // Close commits any pending batch, closes the real connection, and marks all
@@ -112,30 +105,4 @@ func (b *Connector) Driver() driver.Driver {
 // finished. After Close returns it is safe to close the underlying *sql.DB.
 func (b *Connector) Close() error {
 	return b.sc.Close()
-}
-
-// ---------------------------------------------------------------------------
-// batchDriver — thin driver.Driver wrapper
-// ---------------------------------------------------------------------------
-
-type batchDriver struct {
-	connector driver.Connector
-	cfg       Config
-}
-
-func (d *batchDriver) Open(name string) (driver.Conn, error) {
-	if dc, ok := d.connector.(interface {
-		OpenConnector(name string) (driver.Connector, error)
-	}); ok {
-		conn, err := dc.OpenConnector(name)
-		if err != nil {
-			return nil, err
-		}
-		bc, err := New(conn, d.cfg)
-		if err != nil {
-			return nil, err
-		}
-		return bc.Connect(context.Background())
-	}
-	return nil, fmt.Errorf("batchlite: underlying driver does not implement DriverContext")
 }

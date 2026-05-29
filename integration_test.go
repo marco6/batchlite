@@ -8,10 +8,19 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/marco6/batchlite"
 	_ "modernc.org/sqlite"
 )
+
+func testConfig() batchlite.Config {
+	return batchlite.Config{
+		TargetLatencyDrop: 0.1,
+		EWMAAlpha:         0.1,
+		InitialLatency:    time.Millisecond,
+	}
+}
 
 // dsnConnector is a minimal driver.Connector shim for drivers that do not
 // implement driver.DriverContext (e.g. modernc.org/sqlite).
@@ -52,8 +61,12 @@ func newTestDB(t *testing.T, cfg batchlite.Config) (*sql.DB, *batchlite.Connecto
 
 	db := sql.OpenDB(bc)
 	t.Cleanup(func() {
-		db.Close()
-		bc.Close()
+		if err := db.Close(); err != nil {
+			t.Errorf("db close: %v", err)
+		}
+		if err := bc.Close(); err != nil {
+			t.Errorf("db close: %v", err)
+		}
 	})
 
 	// Force a single connection so all operations share the dispatcher.
@@ -75,7 +88,7 @@ func setup(t *testing.T, db *sql.DB) {
 // ---------------------------------------------------------------------------
 
 func TestSingleWriter(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{})
+	db, _ := newTestDB(t, testConfig())
 	setup(t, db)
 
 	_, err := db.Exec(`INSERT INTO items (val) VALUES (?)`, "hello")
@@ -93,7 +106,9 @@ func TestSingleWriter(t *testing.T) {
 }
 
 func TestCommitPersistsData(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{TargetLatencyDrop: 0.10})
+	cfg := testConfig()
+	cfg.TargetLatencyDrop = 0.10
+	db, _ := newTestDB(t, cfg)
 	setup(t, db)
 
 	tx, err := db.Begin()
@@ -122,7 +137,7 @@ func TestCommitPersistsData(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRollbackDoesNotPersist(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{})
+	db, _ := newTestDB(t, testConfig())
 	setup(t, db)
 
 	tx, err := db.Begin()
@@ -151,7 +166,9 @@ func TestRollbackDoesNotPersist(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestConcurrentWriters(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{TargetLatencyDrop: 0.25})
+	cfg := testConfig()
+	cfg.TargetLatencyDrop = 0.25
+	db, _ := newTestDB(t, cfg)
 	setup(t, db)
 	// Allow multiple virtual connections
 	db.SetMaxOpenConns(8)
@@ -191,7 +208,7 @@ func TestConcurrentWriters(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestPreparedStatement(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{})
+	db, _ := newTestDB(t, testConfig())
 	setup(t, db)
 
 	stmt, err := db.Prepare(`INSERT INTO items (val) VALUES (?)`)
@@ -220,7 +237,9 @@ func TestPreparedStatement(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestShutdownDrainsWork(t *testing.T) {
-	db, bc := newTestDB(t, batchlite.Config{TargetLatencyDrop: 0})
+	cfg := testConfig()
+	cfg.TargetLatencyDrop = 0
+	db, bc := newTestDB(t, cfg)
 	setup(t, db)
 
 	const n = 20
@@ -244,7 +263,7 @@ func TestShutdownDrainsWork(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestContextCancellation(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{})
+	db, _ := newTestDB(t, testConfig())
 	setup(t, db)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -264,7 +283,9 @@ func TestContextCancellation(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestZeroDropTarget(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{TargetLatencyDrop: 0})
+	cfg := testConfig()
+	cfg.TargetLatencyDrop = 0
+	db, _ := newTestDB(t, cfg)
 	setup(t, db)
 
 	for i := 0; i < 10; i++ {
@@ -287,7 +308,9 @@ func TestZeroDropTarget(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestHighDropTargetBatches(t *testing.T) {
-	db, _ := newTestDB(t, batchlite.Config{TargetLatencyDrop: 0.50})
+	cfg := testConfig()
+	cfg.TargetLatencyDrop = 0.50
+	db, _ := newTestDB(t, cfg)
 	setup(t, db)
 	db.SetMaxOpenConns(4)
 
@@ -297,7 +320,10 @@ func TestHighDropTargetBatches(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, _ = db.Exec(`INSERT INTO items (val) VALUES (?)`, fmt.Sprintf("batch-%d", i))
+			_, err := db.Exec(`INSERT INTO items (val) VALUES (?)`, fmt.Sprintf("batch-%d", i))
+			if err != nil {
+				t.Errorf("insert %d: %v", i, err)
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -317,14 +343,39 @@ func TestHighDropTargetBatches(t *testing.T) {
 
 func TestConfigValidation(t *testing.T) {
 	connector := sqliteConnector(":memory:")
+	cfg := testConfig()
 
-	_, err := batchlite.New(connector, batchlite.Config{TargetLatencyDrop: -1})
+	cfg.TargetLatencyDrop = -1
+	_, err := batchlite.New(connector, cfg)
 	if err == nil {
-		t.Fatal("expected error for negative TargetLatencyDropPct")
+		t.Fatal("expected error for negative TargetLatencyDrop")
 	}
 
-	_, err = batchlite.New(connector, batchlite.Config{TargetLatencyDrop: 100})
+	cfg = testConfig()
+	cfg.TargetLatencyDrop = 1
+	_, err = batchlite.New(connector, cfg)
 	if err == nil {
-		t.Fatal("expected error for TargetLatencyDropPct == 100")
+		t.Fatal("expected error for TargetLatencyDrop == 1")
+	}
+
+	cfg = testConfig()
+	cfg.EWMAAlpha = 0
+	_, err = batchlite.New(connector, cfg)
+	if err == nil {
+		t.Fatal("expected error for EWMAAlpha == 0")
+	}
+
+	cfg = testConfig()
+	cfg.EWMAAlpha = 1.1
+	_, err = batchlite.New(connector, cfg)
+	if err == nil {
+		t.Fatal("expected error for EWMAAlpha > 1")
+	}
+
+	cfg = testConfig()
+	cfg.InitialLatency = 0
+	_, err = batchlite.New(connector, cfg)
+	if err == nil {
+		t.Fatal("expected error for InitialLatency == 0")
 	}
 }
