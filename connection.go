@@ -275,10 +275,6 @@ func (c *sharedConn) rollbackInner() error {
 	return err
 }
 
-func (c *sharedConn) execOnConn(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	return c.conn.ExecContext(ctx, query, args)
-}
-
 // ---------------------------------------------------------------------------
 // virtualConn
 // ---------------------------------------------------------------------------
@@ -346,9 +342,16 @@ func (c *virtualConn) ExecContext(ctx context.Context, query string, args []driv
 	if err := c.sc.lock(ctx); err != nil {
 		return nil, err
 	}
-	defer c.sc.unlock()
 	c.sc.markWork()
-	return c.sc.execOnConn(ctx, query, args)
+	res, err := c.sc.conn.ExecContext(ctx, query, args)
+	c.sc.unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.sc.current.wait(); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // --- driver.QueryerContext ---
