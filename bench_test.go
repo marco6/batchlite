@@ -79,7 +79,7 @@ func BenchmarkSingleWriter(b *testing.B) {
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("v%d", i)); err != nil {
+				if _, err := db.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -93,7 +93,7 @@ func BenchmarkSingleWriter_Baseline(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("v%d", i)); err != nil {
+		if _, err := db.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -111,10 +111,11 @@ func BenchmarkConcurrentWriters(b *testing.B) {
 			defer cleanup()
 
 			b.ResetTimer()
+			b.SetParallelism(64)
 			b.RunParallel(func(pb *testing.PB) {
 				i := 0
 				for pb.Next() {
-					if _, err := db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("v%d", i)); err != nil {
+					if _, err := db.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
 						b.Error(err)
 					}
 					i++
@@ -129,10 +130,11 @@ func BenchmarkConcurrentWriters_Baseline(b *testing.B) {
 	defer cleanup()
 
 	b.ResetTimer()
+	b.SetParallelism(64)
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0
 		for pb.Next() {
-			if _, err := db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("v%d", i)); err != nil {
+			if _, err := db.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
 				b.Error(err)
 			}
 			i++
@@ -153,13 +155,14 @@ func BenchmarkReadWriteMix(b *testing.B) {
 
 			// Seed some data so reads return rows.
 			for i := 0; i < 100; i++ {
-				_, _ = db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("seed%d", i))
+				_, _ = db.Exec(`INSERT INTO bench (val) VALUES (random())`)
 			}
 
 			b.ResetTimer()
 
 			var writeCount atomic.Int64
 
+			b.SetParallelism(64)
 			b.RunParallel(func(pb *testing.PB) {
 				i := 0
 				for pb.Next() {
@@ -167,7 +170,7 @@ func BenchmarkReadWriteMix(b *testing.B) {
 					isWrite := count%5 == 0 // 1 in 5 = 20% writes
 
 					if isWrite {
-						_, _ = db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("rw%d", i))
+						_, _ = db.Exec(`INSERT INTO bench (val) VALUES (random())`)
 					} else {
 						rows, err := db.Query(`SELECT val FROM bench LIMIT 10`)
 						if err == nil {
@@ -190,13 +193,14 @@ func BenchmarkReadWriteMix_Baseline(b *testing.B) {
 	defer cleanup()
 
 	for i := 0; i < 100; i++ {
-		_, _ = db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("seed%d", i))
+		_, _ = db.Exec(`INSERT INTO bench (val) VALUES (random())`)
 	}
 
 	b.ResetTimer()
 
 	var writeCount atomic.Int64
 
+	b.SetParallelism(64)
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0
 		for pb.Next() {
@@ -204,7 +208,7 @@ func BenchmarkReadWriteMix_Baseline(b *testing.B) {
 			isWrite := count%5 == 0
 
 			if isWrite {
-				_, _ = db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("rw%d", i))
+				_, _ = db.Exec(`INSERT INTO bench (val) VALUES (random())`)
 			} else {
 				rows, err := db.Query(`SELECT val FROM bench LIMIT 10`)
 				if err == nil {
@@ -238,7 +242,7 @@ func BenchmarkBatchedTransaction(b *testing.B) {
 					b.Fatal(err)
 				}
 				for j := 0; j < 10; j++ {
-					if _, err := tx.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("tx%d-%d", i, j)); err != nil {
+					if _, err := tx.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -261,7 +265,7 @@ func BenchmarkBatchedTransaction_Baseline(b *testing.B) {
 			b.Fatal(err)
 		}
 		for j := 0; j < 10; j++ {
-			if _, err := tx.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("tx%d-%d", i, j)); err != nil {
+			if _, err := tx.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
 				b.Fatal(err)
 			}
 		}
