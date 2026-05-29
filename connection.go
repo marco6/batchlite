@@ -3,6 +3,7 @@ package batchlite
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -61,7 +62,10 @@ func prepareInternalStmt(conn connIface, query string) (execStmtIface, error) {
 	}
 	es, ok := s.(execStmtIface)
 	if !ok {
-		s.Close()
+		closeErr := s.Close()
+		if closeErr != nil {
+			return nil, fmt.Errorf("batchlite: prepared statement does not implement StmtExecContext (also failed to close statement: %w)", closeErr)
+		}
 		return nil, fmt.Errorf("batchlite: prepared statement does not implement StmtExecContext")
 	}
 	return es, nil
@@ -111,6 +115,7 @@ func newSharedConn(conn driver.Conn, estimator *latencyEstimator, cfg connConfig
 		return nil, fmt.Errorf("batchlite: driver connection does not implement ExecerContext, QueryerContext or ConnPrepareContext")
 	}
 
+	// #nosec G404 -- Savepoint name is not a secret; only uniqueness is required.
 	saveptName := fmt.Sprintf("sp_%016x", rand.Uint64())
 
 	stmtBegin, err := prepareInternalStmt(c, "BEGIN")
@@ -207,18 +212,20 @@ func (c *sharedConn) markClosed() *batch {
 // pending batch and closes the real connection. Future lock calls return
 // driver.ErrBadConn. Safe to call once.
 func (c *sharedConn) Close() error {
+	var closeErr []error
 	b := c.markClosed()
 	// Release happened inside markClosed; the timer goroutine can now acquire
 	// the lock, commit, and complete b.
 	if b != nil {
-		b.wait()
+		closeErr = append(closeErr, b.wait())
 	}
-	c.stmtBegin.Close()
-	c.stmtCommit.Close()
-	c.stmtSavepoint.Close()
-	c.stmtRelease.Close()
-	c.stmtRollbackTo.Close()
-	return c.conn.Close()
+	closeErr = append(closeErr, c.stmtBegin.Close())
+	closeErr = append(closeErr, c.stmtCommit.Close())
+	closeErr = append(closeErr, c.stmtSavepoint.Close())
+	closeErr = append(closeErr, c.stmtRelease.Close())
+	closeErr = append(closeErr, c.stmtRollbackTo.Close())
+	closeErr = append(closeErr, c.conn.Close())
+	return errors.Join(closeErr...)
 }
 
 func (c *sharedConn) beginBatch() error {
@@ -232,10 +239,7 @@ func (c *sharedConn) beginBatch() error {
 // unrecoverable. If the connection was already closed, the batch is completed
 // with the lock error so that Close's wait() call unblocks.
 func (c *sharedConn) commitBatch(b *batch) {
-	if err := c.lock(context.Background()); err != nil {
-		b.complete(err)
-		return
-	}
+	<-c.ch
 	defer c.unlock()
 
 	c.current = nil
@@ -244,9 +248,11 @@ func (c *sharedConn) commitBatch(b *batch) {
 	_, err := c.stmtCommit.ExecContext(context.Background(), nil)
 	if err == nil {
 		c.estimator.Record(time.Since(start))
-		if beginErr := c.beginBatch(); beginErr != nil {
-			c.closed = true
-			err = beginErr
+		if !c.closed {
+			if beginErr := c.beginBatch(); beginErr != nil {
+				c.closed = true
+				err = beginErr
+			}
 		}
 	} else {
 		c.closed = true
@@ -380,8 +386,12 @@ func (c *virtualConn) PrepareContext(ctx context.Context, query string) (driver.
 	}
 	s, ok := stmt.(stmtIface)
 	if !ok {
-		stmt.Close()
-		return nil, fmt.Errorf("batchlite: driver statement does not implement StmtExecContext and StmtQueryContext")
+		err = fmt.Errorf("batchlite: driver statement does not implement StmtExecContext and StmtQueryContext")
+		closeErr := stmt.Close()
+		if closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
+		return nil, err
 	}
 	return &virtualStmt{conn: c, stmt: s}, nil
 }
@@ -516,6 +526,5 @@ func (r *virtualRows) Close() error {
 	if err != nil {
 		return err
 	}
-	batch.wait()
-	return batch.err
+	return batch.wait()
 }
