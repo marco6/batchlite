@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,7 +63,7 @@ func newBaselineDB(b *testing.B) (*sql.DB, func()) {
 	return db, func() { db.Close() }
 }
 
-// dropPcts are the TargetLatencyDropPct values exercised in parameterised benchmarks.
+// dropPcts are the TargetLatencyDrop values exercised in parameterised benchmarks.
 var dropPcts = []float64{0, 0.10, 0.25, 0.50}
 
 // ---------------------------------------------------------------------------
@@ -104,7 +104,6 @@ func BenchmarkSingleWriter_Baseline(b *testing.B) {
 // ---------------------------------------------------------------------------
 
 func BenchmarkConcurrentWriters(b *testing.B) {
-	const goroutines = 8
 	for _, pct := range dropPcts {
 		pct := pct
 		b.Run(fmt.Sprintf("drop=%.0f%%", pct*100), func(b *testing.B) {
@@ -121,7 +120,6 @@ func BenchmarkConcurrentWriters(b *testing.B) {
 					i++
 				}
 			})
-			_ = goroutines
 		})
 	}
 }
@@ -160,18 +158,13 @@ func BenchmarkReadWriteMix(b *testing.B) {
 
 			b.ResetTimer()
 
-			var mu sync.Mutex
-			writeCount := 0
+			var writeCount atomic.Int64
 
 			b.RunParallel(func(pb *testing.PB) {
 				i := 0
 				for pb.Next() {
-					mu.Lock()
-					isWrite := writeCount%5 == 0 // 1 in 5 = 20% writes
-					if isWrite {
-						writeCount++
-					}
-					mu.Unlock()
+					count := writeCount.Add(1)
+					isWrite := count%5 == 0 // 1 in 5 = 20% writes
 
 					if isWrite {
 						_, _ = db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("rw%d", i))
@@ -202,18 +195,13 @@ func BenchmarkReadWriteMix_Baseline(b *testing.B) {
 
 	b.ResetTimer()
 
-	var mu sync.Mutex
-	writeCount := 0
+	var writeCount atomic.Int64
 
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0
 		for pb.Next() {
-			mu.Lock()
-			isWrite := writeCount%5 == 0
-			if isWrite {
-				writeCount++
-			}
-			mu.Unlock()
+			count := writeCount.Add(1)
+			isWrite := count%5 == 0
 
 			if isWrite {
 				_, _ = db.Exec(`INSERT INTO bench (val) VALUES (?)`, fmt.Sprintf("rw%d", i))
