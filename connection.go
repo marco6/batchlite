@@ -458,6 +458,7 @@ func (s *virtualStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 		if err := s.conn.sc.lock(ctx); err != nil {
 			return nil, err
 		}
+		s.conn.sc.markWork()
 		rows, err := s.stmt.QueryContext(ctx, args)
 		if err != nil {
 			s.conn.sc.unlock()
@@ -465,7 +466,7 @@ func (s *virtualStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 		}
 		return &virtualRows{Rows: rows, sc: s.conn.sc}, nil
 	}
-
+	s.conn.sc.markWork()
 	rows, err := s.stmt.QueryContext(ctx, args)
 	if err != nil {
 		return nil, err
