@@ -526,5 +526,8 @@ func (r *virtualRows) Close() error {
 	if err != nil {
 		return err
 	}
+	if batch == nil {
+		return nil
+	}
 	return batch.wait()
 }
