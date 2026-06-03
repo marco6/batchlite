@@ -410,13 +410,13 @@ type virtualTx struct {
 }
 
 func (t *virtualTx) Commit() error {
-	defer func() {
-		batch := t.conn.sc.current
-		t.conn.txActive = false
-		t.conn.sc.unlock()
-		batch.wait()
-	}()
-	return t.conn.sc.commitInner()
+	if err := t.conn.sc.commitInner(); err != nil {
+		return err
+	}
+	batch := t.conn.sc.current
+	t.conn.txActive = false
+	t.conn.sc.unlock()
+	return batch.wait()
 }
 
 func (t *virtualTx) Rollback() error {
