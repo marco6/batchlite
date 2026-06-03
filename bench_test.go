@@ -127,12 +127,14 @@ func BenchmarkConcurrentWriters(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				conn, err := db.Conn(context.Background())
 				if err != nil {
-					b.Fatalf("db.Conn: %v", err)
+					b.Errorf("db.Conn: %v", err)
+					return
 				}
 				defer conn.Close()
 				stmt, err := conn.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
 				if err != nil {
-					b.Fatalf("prepare: %v", err)
+					b.Errorf("prepare: %v", err)
+					return
 				}
 				defer stmt.Close()
 				i := 0
@@ -187,17 +189,20 @@ func BenchmarkReadWriteMix(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				conn, err := db.Conn(context.Background())
 				if err != nil {
-					b.Fatalf("db.Conn: %v", err)
+					b.Errorf("db.Conn: %v", err)
+					return
 				}
 				defer conn.Close()
 				writeStmt, err := conn.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
 				if err != nil {
-					b.Fatalf("prepare write: %v", err)
+					b.Errorf("prepare write: %v", err)
+					return
 				}
 				defer writeStmt.Close()
 				readStmt, err := conn.PrepareContext(context.Background(), `SELECT val FROM bench LIMIT 10`)
 				if err != nil {
-					b.Fatalf("prepare read: %v", err)
+					b.Errorf("prepare read: %v", err)
+					return
 				}
 				defer readStmt.Close()
 
@@ -311,27 +316,35 @@ func BenchmarkConcurrentTransaction(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				conn, err := db.Conn(context.Background())
 				if err != nil {
-					b.Fatalf("db.Conn: %v", err)
+					b.Errorf("db.Conn: %v", err)
+					return
 				}
 				defer conn.Close()
 
 				for pb.Next() {
 					tx, err := conn.BeginTx(context.Background(), nil)
 					if err != nil {
-						b.Fatal(err)
+						b.Error(err)
+						return
 					}
 					txStmt, err := tx.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
 					if err != nil {
-						b.Fatal(err)
+						b.Error(err)
+						_ = tx.Rollback()
+						return
 					}
 					for j := 0; j < 10; j++ {
 						if _, err := txStmt.Exec(); err != nil {
-							b.Fatal(err)
+							b.Error(err)
+							_ = txStmt.Close()
+							_ = tx.Rollback()
+							return
 						}
 					}
-					txStmt.Close()
+					_ = txStmt.Close()
 					if err := tx.Commit(); err != nil {
-						b.Fatal(err)
+						b.Error(err)
+						return
 					}
 				}
 			})
@@ -339,7 +352,7 @@ func BenchmarkConcurrentTransaction(b *testing.B) {
 	}
 }
 
-func BenchmarkBatchedTransaction_Baseline(b *testing.B) {
+func BenchmarkTransaction_Baseline(b *testing.B) {
 	db, cleanup := newBaselineDB(b)
 	defer cleanup()
 
