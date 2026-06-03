@@ -344,11 +344,13 @@ func (c *virtualConn) ExecContext(ctx context.Context, query string, args []driv
 	}
 	c.sc.markWork()
 	res, err := c.sc.conn.ExecContext(ctx, query, args)
+	batch := c.sc.current
 	c.sc.unlock()
+	// No need to wait if the statement failed: there is nothing to commit.
 	if err != nil {
 		return nil, err
 	}
-	if err := c.sc.current.wait(); err != nil {
+	if err := batch.wait(); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -408,11 +410,13 @@ type virtualTx struct {
 }
 
 func (t *virtualTx) Commit() error {
-	defer func() {
-		t.conn.txActive = false
-		t.conn.sc.unlock()
-	}()
-	return t.conn.sc.commitInner()
+	if err := t.conn.sc.commitInner(); err != nil {
+		return err
+	}
+	batch := t.conn.sc.current
+	t.conn.txActive = false
+	t.conn.sc.unlock()
+	return batch.wait()
 }
 
 func (t *virtualTx) Rollback() error {
@@ -460,10 +464,21 @@ func (s *virtualStmt) ExecContext(ctx context.Context, args []driver.NamedValue)
 		if err := s.conn.sc.lock(ctx); err != nil {
 			return nil, err
 		}
-		defer s.conn.sc.unlock()
 	}
 	s.conn.sc.markWork()
-	return s.stmt.ExecContext(ctx, args)
+	res, err := s.stmt.ExecContext(ctx, args)
+	if !s.conn.txActive {
+		batch := s.conn.sc.current
+		s.conn.sc.unlock()
+		// No need to wait if the statement failed: there is nothing to commit.
+		if err != nil {
+			return nil, err
+		}
+		if err := batch.wait(); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
 }
 
 func (s *virtualStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {

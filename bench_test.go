@@ -1,6 +1,7 @@
 package batchlite_test
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
@@ -40,7 +41,7 @@ func newBenchDB(b *testing.B, cfg batchlite.Config) (*sql.DB, func()) {
 		b.Fatalf("batchlite.New: %v", err)
 	}
 	db := sql.OpenDB(bc)
-	db.SetMaxOpenConns(8)
+	db.SetMaxOpenConns(0)
 
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS bench (id INTEGER PRIMARY KEY, val TEXT)`)
 	if err != nil {
@@ -77,9 +78,20 @@ func BenchmarkSingleWriter(b *testing.B) {
 			db, cleanup := newBenchDB(b, batchlite.Config{TargetLatencyDrop: pct})
 			defer cleanup()
 
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				b.Fatalf("db.Conn: %v", err)
+			}
+			defer conn.Close()
+			stmt, err := conn.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
+			if err != nil {
+				b.Fatalf("prepare: %v", err)
+			}
+			defer stmt.Close()
+
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := db.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
+				if _, err := stmt.Exec(); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -113,9 +125,21 @@ func BenchmarkConcurrentWriters(b *testing.B) {
 			b.ResetTimer()
 			b.SetParallelism(64)
 			b.RunParallel(func(pb *testing.PB) {
+				conn, err := db.Conn(context.Background())
+				if err != nil {
+					b.Errorf("db.Conn: %v", err)
+					return
+				}
+				defer conn.Close()
+				stmt, err := conn.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
+				if err != nil {
+					b.Errorf("prepare: %v", err)
+					return
+				}
+				defer stmt.Close()
 				i := 0
 				for pb.Next() {
-					if _, err := db.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
+					if _, err := stmt.Exec(); err != nil {
 						b.Error(err)
 					}
 					i++
@@ -148,7 +172,6 @@ func BenchmarkConcurrentWriters_Baseline(b *testing.B) {
 
 func BenchmarkReadWriteMix(b *testing.B) {
 	for _, pct := range dropPcts {
-		pct := pct
 		b.Run(fmt.Sprintf("drop=%.0f%%", pct*100), func(b *testing.B) {
 			db, cleanup := newBenchDB(b, batchlite.Config{TargetLatencyDrop: pct})
 			defer cleanup()
@@ -164,15 +187,33 @@ func BenchmarkReadWriteMix(b *testing.B) {
 
 			b.SetParallelism(64)
 			b.RunParallel(func(pb *testing.PB) {
-				i := 0
+				conn, err := db.Conn(context.Background())
+				if err != nil {
+					b.Errorf("db.Conn: %v", err)
+					return
+				}
+				defer conn.Close()
+				writeStmt, err := conn.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
+				if err != nil {
+					b.Errorf("prepare write: %v", err)
+					return
+				}
+				defer writeStmt.Close()
+				readStmt, err := conn.PrepareContext(context.Background(), `SELECT val FROM bench LIMIT 10`)
+				if err != nil {
+					b.Errorf("prepare read: %v", err)
+					return
+				}
+				defer readStmt.Close()
+
 				for pb.Next() {
 					count := writeCount.Add(1)
 					isWrite := count%5 == 0 // 1 in 5 = 20% writes
 
 					if isWrite {
-						_, _ = db.Exec(`INSERT INTO bench (val) VALUES (random())`)
+						_, _ = writeStmt.Exec()
 					} else {
-						rows, err := db.Query(`SELECT val FROM bench LIMIT 10`)
+						rows, err := readStmt.Query()
 						if err == nil {
 							for rows.Next() {
 								var v string
@@ -181,7 +222,6 @@ func BenchmarkReadWriteMix(b *testing.B) {
 							rows.Close()
 						}
 					}
-					i++
 				}
 			})
 		})
@@ -225,27 +265,39 @@ func BenchmarkReadWriteMix_Baseline(b *testing.B) {
 }
 
 // ---------------------------------------------------------------------------
-// BenchmarkBatchedTransaction — explicit multi-row transactions
+// BenchmarkTransaction — explicit multi-row transactions
 // ---------------------------------------------------------------------------
 
-func BenchmarkBatchedTransaction(b *testing.B) {
+func BenchmarkTransaction(b *testing.B) {
 	for _, pct := range dropPcts {
-		pct := pct
 		b.Run(fmt.Sprintf("drop=%.0f%%", pct*100), func(b *testing.B) {
 			db, cleanup := newBenchDB(b, batchlite.Config{TargetLatencyDrop: pct})
 			defer cleanup()
 
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				b.Fatalf("db.Conn: %v", err)
+			}
+			defer conn.Close()
+			stmt, err := conn.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
+			if err != nil {
+				b.Fatalf("prepare: %v", err)
+			}
+			defer stmt.Close()
+
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				tx, err := db.Begin()
+				tx, err := conn.BeginTx(context.Background(), nil)
 				if err != nil {
 					b.Fatal(err)
 				}
+				txStmt := tx.Stmt(stmt)
 				for j := 0; j < 10; j++ {
-					if _, err := tx.Exec(`INSERT INTO bench (val) VALUES (random())`); err != nil {
+					if _, err := txStmt.Exec(); err != nil {
 						b.Fatal(err)
 					}
 				}
+				txStmt.Close()
 				if err := tx.Commit(); err != nil {
 					b.Fatal(err)
 				}
@@ -254,7 +306,53 @@ func BenchmarkBatchedTransaction(b *testing.B) {
 	}
 }
 
-func BenchmarkBatchedTransaction_Baseline(b *testing.B) {
+func BenchmarkConcurrentTransaction(b *testing.B) {
+	for _, pct := range dropPcts {
+		b.Run(fmt.Sprintf("drop=%.0f%%", pct*100), func(b *testing.B) {
+			db, cleanup := newBenchDB(b, batchlite.Config{TargetLatencyDrop: pct})
+			defer cleanup()
+
+			b.SetParallelism(64)
+			b.RunParallel(func(pb *testing.PB) {
+				conn, err := db.Conn(context.Background())
+				if err != nil {
+					b.Errorf("db.Conn: %v", err)
+					return
+				}
+				defer conn.Close()
+
+				for pb.Next() {
+					tx, err := conn.BeginTx(context.Background(), nil)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					txStmt, err := tx.PrepareContext(context.Background(), `INSERT INTO bench (val) VALUES (random())`)
+					if err != nil {
+						b.Error(err)
+						_ = tx.Rollback()
+						return
+					}
+					for j := 0; j < 10; j++ {
+						if _, err := txStmt.Exec(); err != nil {
+							b.Error(err)
+							_ = txStmt.Close()
+							_ = tx.Rollback()
+							return
+						}
+					}
+					_ = txStmt.Close()
+					if err := tx.Commit(); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkTransaction_Baseline(b *testing.B) {
 	db, cleanup := newBaselineDB(b)
 	defer cleanup()
 
