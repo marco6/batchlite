@@ -411,6 +411,7 @@ func (t *virtualTx) Commit() error {
 	defer func() {
 		t.conn.txActive = false
 		t.conn.sc.unlock()
+		t.conn.sc.current.wait()
 	}()
 	return t.conn.sc.commitInner()
 }
@@ -460,7 +461,10 @@ func (s *virtualStmt) ExecContext(ctx context.Context, args []driver.NamedValue)
 		if err := s.conn.sc.lock(ctx); err != nil {
 			return nil, err
 		}
-		defer s.conn.sc.unlock()
+		defer func() {
+			s.conn.sc.unlock()
+			s.conn.sc.current.wait()
+		}()
 	}
 	s.conn.sc.markWork()
 	return s.stmt.ExecContext(ctx, args)
