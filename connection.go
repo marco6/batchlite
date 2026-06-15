@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"time"
 )
 
@@ -107,7 +108,13 @@ type sharedConn struct {
 	stmtSavepoint  execStmtIface
 	stmtRelease    execStmtIface
 	stmtRollbackTo execStmtIface
+
+	// commitReqCh serialises delayed commit requests into a single worker
+	// goroutine that remains pinned to one OS thread.
+	commitReqCh chan *batch
 }
+
+var errConnAlreadyClosed = errors.New("batchlite: connection already closed")
 
 func newSharedConn(conn driver.Conn, estimator *latencyEstimator, cfg connConfig) (*sharedConn, error) {
 	c, ok := conn.(connIface)
@@ -152,11 +159,24 @@ func newSharedConn(conn driver.Conn, estimator *latencyEstimator, cfg connConfig
 		stmtSavepoint:  stmtSavepoint,
 		stmtRelease:    stmtRelease,
 		stmtRollbackTo: stmtRollbackTo,
+		commitReqCh:    make(chan *batch, 1),
 	}
 	if err := sc.beginBatch(); err != nil {
 		return nil, err
 	}
+	go sc.runCommitWorker()
 	return sc, nil
+}
+
+func (c *sharedConn) runCommitWorker() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	for b := range c.commitReqCh {
+		wait := time.Duration(float64(c.estimator.Estimate()) * c.cfg.TargetLatencyDrop)
+		time.Sleep(wait)
+		c.commitBatch(b)
+	}
 }
 
 // lock acquires the token. Returns driver.ErrBadConn if the connection is closed.
@@ -189,23 +209,20 @@ func (c *sharedConn) markWork() {
 	}
 	b := newBatch()
 	c.current = b
-	wait := time.Duration(float64(c.estimator.Estimate()) * c.cfg.TargetLatencyDrop)
-	go func() {
-		time.Sleep(wait)
-		c.commitBatch(b)
-	}()
+	c.commitReqCh <- b
 }
 
 // markClosed atomically marks the connection as closed and returns the pending
-// batch (if any) so the caller can wait for it. Uses defer for panic safety.
-func (c *sharedConn) markClosed() *batch {
+// batch (if any). Returns errConnAlreadyClosed if already closed.
+// Uses defer for panic safety.
+func (c *sharedConn) markClosed() (*batch, error) {
 	<-c.ch
 	defer c.unlock()
 	if c.closed {
-		return nil
+		return nil, errConnAlreadyClosed
 	}
 	c.closed = true
-	return c.current
+	return c.current, nil
 }
 
 // Close waits for the current borrow (if any) to finish, then commits the
@@ -213,12 +230,19 @@ func (c *sharedConn) markClosed() *batch {
 // driver.ErrBadConn. Safe to call once.
 func (c *sharedConn) Close() error {
 	var closeErr []error
-	b := c.markClosed()
-	// Release happened inside markClosed; the timer goroutine can now acquire
-	// the lock, commit, and complete b.
+	b, err := c.markClosed()
+	if errors.Is(err, errConnAlreadyClosed) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Release happened inside markClosed; the commit worker can now acquire the
+	// lock, commit, and complete b.
 	if b != nil {
 		closeErr = append(closeErr, b.wait())
 	}
+	close(c.commitReqCh)
 	closeErr = append(closeErr, c.stmtBegin.Close())
 	closeErr = append(closeErr, c.stmtCommit.Close())
 	closeErr = append(closeErr, c.stmtSavepoint.Close())

@@ -258,6 +258,22 @@ func TestShutdownDrainsWork(t *testing.T) {
 	// without a deadlock or panic the drain logic works.
 }
 
+func TestConnectorCloseIsIdempotent(t *testing.T) {
+	db, bc := newTestDB(t, testConfig())
+	setup(t, db)
+
+	if _, err := db.Exec(`INSERT INTO items (val) VALUES (?)`, "double-close"); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	if err := bc.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	if err := bc.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Context cancellation
 // ---------------------------------------------------------------------------
